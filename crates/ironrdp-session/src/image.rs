@@ -12,9 +12,54 @@ use crate::{SessionResult, custom_err};
 
 const TILE_SIZE: u16 = 64;
 
+/// Pluggable backing storage for [`DecodedImage`]'s primary framebuffer.
+///
+/// Patched into ironrdp-session for the mrdp project per [[ADR-0007]] so the
+/// framebuffer can live in an externally-allocated region (specifically: an
+/// IOSurface mmap'd region on macOS, which Metal can sample without a CPU
+/// copy). The trait is intentionally minimal — only slice access is needed
+/// because the framebuffer dimensions are fixed at construction time. The
+/// `pointer_backbuffer` field stays a `Vec<u8>` because its `resize` call
+/// site (cursor compositing) does not fit a slice-shaped trait; it is also
+/// internal scratch space that the GPU never samples, so it does not need
+/// to live in the external backing.
+///
+/// Implementations MUST be `Send` so [`DecodedImage`] remains `Send` (the
+/// existing `assert_impl!(DecodedImage: Send)` in this module pins this).
+///
+/// `begin_frame_write` and `end_frame_write` are no-ops for owned-buffer
+/// backings (e.g. `Vec<u8>`) but acquire/release an external lock for
+/// backings that need it (e.g. an IOSurface, which must be locked while
+/// the CPU writes pixels so the GPU does not read torn output). Callers
+/// that drive the decode pipeline (e.g. mrdp-core's render loop) MUST
+/// call `begin_frame_write` before invoking `ActiveStage::process` and
+/// `end_frame_write` immediately afterwards. `as_mut_slice` invoked
+/// outside a `begin_frame_write` / `end_frame_write` pair is implementation-
+/// defined for external-buffer backings; for the IOSurface backing it
+/// will return a slice over the locked base address only if the lock is
+/// currently held, otherwise it panics.
+pub trait ImageBacking: Send {
+    fn as_slice(&self) -> &[u8];
+    fn as_mut_slice(&mut self) -> &mut [u8];
+    /// Default: no-op. Override for backings that require an external
+    /// lock for write access (IOSurface, shared memory).
+    fn begin_frame_write(&mut self) {}
+    /// Default: no-op. Override paired with `begin_frame_write`.
+    fn end_frame_write(&mut self) {}
+}
+
+impl ImageBacking for Vec<u8> {
+    fn as_slice(&self) -> &[u8] {
+        Vec::as_slice(self)
+    }
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        Vec::as_mut_slice(self)
+    }
+}
+
 pub struct DecodedImage {
     pixel_format: PixelFormat,
-    data: Vec<u8>,
+    data: Box<dyn ImageBacking>,
 
     /// Part of the pointer image which should be drawn
     pointer_src_rect: InclusiveRectangle,
@@ -44,7 +89,7 @@ impl core::fmt::Debug for DecodedImage {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("DecodedImage")
             .field("pixel_format", &self.pixel_format)
-            .field("data_len", &self.data.len())
+            .field("data_len", &self.data.as_slice().len())
             .field("pointer_src_rect", &self.pointer_src_rect)
             .field("pointer_draw_x", &self.pointer_draw_x)
             .field("pointer_draw_y", &self.pointer_draw_y)
@@ -145,10 +190,27 @@ fn copy_cursor_data(
 impl DecodedImage {
     pub fn new(pixel_format: PixelFormat, width: u16, height: u16) -> Self {
         let len = usize::from(width) * usize::from(height) * usize::from(pixel_format.bytes_per_pixel());
+        Self::with_backing(pixel_format, width, height, Box::new(vec![0u8; len]))
+    }
 
+    /// Construct a [`DecodedImage`] with an externally-supplied backing
+    /// buffer (e.g. an IOSurface base-address wrapper). Patched in for
+    /// the mrdp project per [[ADR-0007]] to enable end-to-end zero-copy
+    /// from RDP decode to GPU sample.
+    ///
+    /// The caller MUST ensure `backing.as_mut_slice().len() >= width *
+    /// height * pixel_format.bytes_per_pixel()`; this constructor does
+    /// not check, because the IOSurface allocator already enforces the
+    /// invariant at surface-creation time.
+    pub fn with_backing(
+        pixel_format: PixelFormat,
+        width: u16,
+        height: u16,
+        backing: Box<dyn ImageBacking>,
+    ) -> Self {
         Self {
             pixel_format,
-            data: vec![0; len],
+            data: backing,
             width,
             height,
 
@@ -174,7 +236,22 @@ impl DecodedImage {
     }
 
     pub fn data(&self) -> &[u8] {
-        &self.data
+        self.data.as_slice()
+    }
+
+    /// Acquire the backing's frame-write lock (if any) so subsequent
+    /// `ActiveStage::process` calls can safely write into `as_mut_slice`.
+    /// Pair with [`Self::end_frame_write`]. No-op for owned-buffer
+    /// backings; load-bearing for IOSurface-backed images per [[ADR-0007]].
+    pub fn begin_frame_write(&mut self) {
+        self.data.begin_frame_write();
+    }
+
+    /// Release the backing's frame-write lock. MUST be called after each
+    /// `begin_frame_write` regardless of whether the intervening
+    /// `ActiveStage::process` succeeded.
+    pub fn end_frame_write(&mut self) {
+        self.data.end_frame_write();
     }
 
     pub fn width(&self) -> u16 {
@@ -193,7 +270,7 @@ impl DecodedImage {
         let start = usize::from(rect.left) * self.bytes_per_pixel() + usize::from(rect.top) * self.stride();
         let end =
             start + usize::from(rect.height() - 1) * self.stride() + usize::from(rect.width()) * self.bytes_per_pixel();
-        &self.data[start..end]
+        &self.data.as_slice()[start..end]
     }
 
     pub fn height(&self) -> u16 {
@@ -212,7 +289,7 @@ impl DecodedImage {
             return Ok(None);
         }
 
-        if self.data.is_empty() {
+        if self.data.as_slice().is_empty() {
             return Ok(None);
         }
 
@@ -255,7 +332,7 @@ impl DecodedImage {
                     &self.pointer_backbuffer,
                     (0, 0),
                     pointer_src_rect_width * 4,
-                    &mut self.data,
+                    self.data.as_mut_slice(),
                     width * 4,
                     (pointer_draw_x, pointer_draw_y),
                     (pointer_src_rect_width, pointer_src_rect_height),
@@ -272,7 +349,7 @@ impl DecodedImage {
                 self.pointer_backbuffer.resize(buffer_size, 0);
 
                 copy_cursor_data(
-                    &self.data,
+                    self.data.as_slice(),
                     (pointer_draw_x, pointer_draw_y),
                     width * 4,
                     &mut self.pointer_backbuffer,
@@ -291,7 +368,7 @@ impl DecodedImage {
                         usize::from(self.pointer_src_rect.top),
                     ),
                     usize::from(pointer.width) * 4,
-                    &mut self.data,
+                    self.data.as_mut_slice(),
                     width * 4,
                     (pointer_draw_x, pointer_draw_y),
                     (pointer_src_rect_width, pointer_src_rect_height),
@@ -530,9 +607,9 @@ impl DecodedImage {
 
             let mut destination_image_region = ImageRegionMut {
                 region: region_rectangle.clone(),
-                step: self.width() * u16::from(self.pixel_format.bytes_per_pixel()),
+                step: self.width * u16::from(self.pixel_format.bytes_per_pixel()),
                 pixel_format: self.pixel_format,
-                data: &mut self.data,
+                data: self.data.as_mut_slice(),
             };
 
             trace!("Source image region: {:?}", source_image_region.region);
@@ -572,6 +649,7 @@ impl DecodedImage {
 
         let pointer_rendering_state = self.pointer_rendering_begin(update_rectangle)?;
 
+        let data = self.data.as_mut_slice();
         rgb16
             .chunks_exact(rectangle_width * SRC_COLOR_DEPTH)
             .rev()
@@ -588,10 +666,10 @@ impl DecodedImage {
                         let dst_idx = ((top + row_idx) * image_width + left + col_idx) * DST_COLOR_DEPTH;
 
                         let [r, g, b] = rdp_16bit_to_rgb(rgb16_value);
-                        self.data[dst_idx + ri] = r;
-                        self.data[dst_idx + gi] = g;
-                        self.data[dst_idx + bi] = b;
-                        self.data[dst_idx + ai] = 0xff;
+                        data[dst_idx + ri] = r;
+                        data[dst_idx + gi] = g;
+                        data[dst_idx + bi] = b;
+                        data[dst_idx + ai] = 0xff;
                     })
             });
 
@@ -625,6 +703,7 @@ impl DecodedImage {
 
         let pointer_rendering_state = self.pointer_rendering_begin(update_rectangle)?;
 
+        let data = self.data.as_mut_slice();
         rgb15
             .chunks_exact(rectangle_width * SRC_COLOR_DEPTH)
             .rev()
@@ -641,10 +720,10 @@ impl DecodedImage {
                         let dst_idx = ((top + row_idx) * image_width + left + col_idx) * DST_COLOR_DEPTH;
 
                         let [r, g, b] = rdp_15bit_to_rgb(rgb15_value);
-                        self.data[dst_idx + ri] = r;
-                        self.data[dst_idx + gi] = g;
-                        self.data[dst_idx + bi] = b;
-                        self.data[dst_idx + ai] = 0xff;
+                        data[dst_idx + ri] = r;
+                        data[dst_idx + gi] = g;
+                        data[dst_idx + bi] = b;
+                        data[dst_idx + ai] = 0xff;
                     })
             });
 
@@ -680,6 +759,7 @@ impl DecodedImage {
 
         let pointer_rendering_state = self.pointer_rendering_begin(update_rectangle)?;
 
+        let data = self.data.as_mut_slice();
         bgr24
             .chunks_exact(rectangle_width * SRC_COLOR_DEPTH)
             .rev()
@@ -691,10 +771,10 @@ impl DecodedImage {
                         let dst_idx = ((top + row_idx) * image_width + left + col_idx) * DST_COLOR_DEPTH;
 
                         // BGR -> RGB channel swap
-                        self.data[dst_idx + ri] = src_pixel[2];
-                        self.data[dst_idx + gi] = src_pixel[1];
-                        self.data[dst_idx + bi] = src_pixel[0];
-                        self.data[dst_idx + ai] = 0xff;
+                        data[dst_idx + ri] = src_pixel[2];
+                        data[dst_idx + gi] = src_pixel[1];
+                        data[dst_idx + bi] = src_pixel[0];
+                        data[dst_idx + ai] = 0xff;
                     })
             });
 
@@ -729,6 +809,7 @@ impl DecodedImage {
 
         let pointer_rendering_state = self.pointer_rendering_begin(update_rectangle)?;
 
+        let data = self.data.as_mut_slice();
         indexed
             .chunks_exact(rectangle_width)
             .rev()
@@ -737,10 +818,10 @@ impl DecodedImage {
                 row.iter().enumerate().for_each(|(col_idx, &index)| {
                     let dst_idx = ((top + row_idx) * image_width + left + col_idx) * DST_COLOR_DEPTH;
                     let [r, g, b] = palette[usize::from(index)];
-                    self.data[dst_idx + ri] = r;
-                    self.data[dst_idx + gi] = g;
-                    self.data[dst_idx + bi] = b;
-                    self.data[dst_idx + ai] = 0xff;
+                    data[dst_idx + ri] = r;
+                    data[dst_idx + gi] = g;
+                    data[dst_idx + bi] = b;
+                    data[dst_idx + ai] = 0xff;
                 })
             });
 
@@ -775,16 +856,17 @@ impl DecodedImage {
 
         let pointer_rendering_state = self.pointer_rendering_begin(update_rectangle)?;
 
+        let data = self.data.as_mut_slice();
         rgb24.enumerate().for_each(|(row_idx, row)| {
             row.chunks_exact(SRC_COLOR_DEPTH)
                 .enumerate()
                 .for_each(|(col_idx, src_pixel)| {
                     let dst_idx = ((top + row_idx) * image_width + left + col_idx) * DST_COLOR_DEPTH;
 
-                    self.data[dst_idx + ri] = src_pixel[0];
-                    self.data[dst_idx + gi] = src_pixel[1];
-                    self.data[dst_idx + bi] = src_pixel[2];
-                    self.data[dst_idx + ai] = 0xFF;
+                    data[dst_idx + ri] = src_pixel[0];
+                    data[dst_idx + gi] = src_pixel[1];
+                    data[dst_idx + bi] = src_pixel[2];
+                    data[dst_idx + ai] = 0xFF;
                 })
         });
 
@@ -834,6 +916,7 @@ impl DecodedImage {
         let pointer_rendering_state = self.pointer_rendering_begin(update_rectangle)?;
 
         if format == self.pixel_format {
+            let data = self.data.as_mut_slice();
             rgb32
                 .chunks_exact(rectangle_width * SRC_COLOR_DEPTH)
                 .rev()
@@ -844,11 +927,12 @@ impl DecodedImage {
                         .for_each(|(col_idx, src_pixel)| {
                             let dst_idx = ((top + row_idx) * image_width + left + col_idx) * DST_COLOR_DEPTH;
 
-                            self.data[dst_idx..dst_idx + SRC_COLOR_DEPTH].copy_from_slice(src_pixel);
+                            data[dst_idx..dst_idx + SRC_COLOR_DEPTH].copy_from_slice(src_pixel);
                         })
                 });
         } else {
             let [ri, gi, bi, ai] = self.pixel_format.channel_offsets();
+            let data = self.data.as_mut_slice();
             rgb32
                 .chunks_exact(rectangle_width * SRC_COLOR_DEPTH)
                 .rev()
@@ -863,10 +947,10 @@ impl DecodedImage {
                                 .read_color(src_pixel)
                                 .map_err(|err| custom_err!("read color", err))?;
 
-                            self.data[dst_idx + ri] = c.r;
-                            self.data[dst_idx + gi] = c.g;
-                            self.data[dst_idx + bi] = c.b;
-                            self.data[dst_idx + ai] = c.a;
+                            data[dst_idx + ri] = c.r;
+                            data[dst_idx + gi] = c.g;
+                            data[dst_idx + bi] = c.b;
+                            data[dst_idx + ai] = c.a;
 
                             Ok(())
                         })?;
